@@ -87,29 +87,48 @@ test('shapes composed before the map loads are queued and flushed on load', asyn
   const circle = createCircleState({ id: 'c1', center: createGeoPoint({ latitude: 35, longitude: 139 }), radiusMeters: 100, strokeColor: '#112233' });
   const polyline = createPolylineState({ id: 'l1', points: [createGeoPoint({ latitude: 35, longitude: 139 }), createGeoPoint({ latitude: 36, longitude: 140 })] });
   const polygon = createPolygonState({ id: 'p1', points: [createGeoPoint({ latitude: 35, longitude: 139 }), createGeoPoint({ latitude: 36, longitude: 139 }), createGeoPoint({ latitude: 36, longitude: 140 })], fillColor: '#00ff0080' });
-  await controller.compositionCircles([circle]);
-  await controller.compositionPolylines([polyline]);
-  await controller.compositionPolygons([polygon]);
+  void controller.compositionCircles([circle]);
+  void controller.compositionPolylines([polyline]);
+  void controller.compositionPolygons([polygon]);
   assert.deepEqual(rn.commands, [], 'nothing reaches native before onNativeMapLoaded');
 
   let initialized = 0;
   controller.setMapInitializedListener(() => initialized++);
   controller.onNativeMapLoaded();
   // 読み込み時の流し順は circle → groundImage → polygon → polyline → raster で固定。
-  assert.deepEqual(sent(), ['compositionCircles', 'compositionPolygons', 'compositionPolylines']);
+  // 各種類とも begin のあと 1 バッチ目を送り、ネイティブの ACK を待つ（マーカーと同じ）。
+  const begins = rn.commands.filter((c) => c.command === 'beginOverlayComposition');
+  assert.deepEqual(begins.map((c) => c.args[0]), ['circle', 'polygon', 'polyline']);
+  const appends = rn.commands.filter((c) => c.command === 'appendOverlayComposition');
+  assert.deepEqual(appends.map((c) => [c.args[0], c.args[2]]), [['circle', 0], ['polygon', 0], ['polyline', 0]]);
   assert.equal(initialized, 1);
 
-  const [circles] = rn.commands[0].args;
-  assert.equal(circles[0].id, 'c1');
-  assert.equal(circles[0].radiusMeters, 100);
-  assert.deepEqual(circles[0].strokeColor, { color: '#112233' });
-  const [polygons] = rn.commands[1].args;
-  assert.deepEqual(polygons[0].fillColor, { color: '#00ff0080' });
-  assert.equal(polygons[0].points.length, 3);
+  // バッチは配列の束（SoA）。
+  const circles = appends[0].args[3];
+  assert.deepEqual(circles.ids, ['c1']);
+  assert.deepEqual(circles.radiusMeters, [100]);
+  assert.deepEqual(circles.centers, [35, 139, 0]);
+  const polygons = appends[1].args[3];
+  assert.deepEqual(polygons.pointCounts, [3]);
+  assert.equal(polygons.points.length, 9);
 
-  // 読み込み後は即時に送る。
+  // ACK が揃うと commit を送る。
+  for (const append of appends) {
+    const [kind, generation, sequence] = append.args;
+    controller.onNativeOverlayCompositionBatchProcessed(kind, generation, sequence);
+  }
+  await tick();
+  const commits = rn.commands.filter((c) => c.command === 'commitOverlayComposition');
+  assert.deepEqual(commits.map((c) => c.args[0]), ['circle', 'polygon', 'polyline']);
+  for (const commit of commits) {
+    const [kind, generation] = commit.args;
+    controller.onNativeOverlayCompositionBatchProcessed(kind, generation, -1);
+  }
+  await tick();
+
+  // commit のあとは即時に送る。
   rn.commands.length = 0;
-  await controller.updateCircle(circle.copy({ radiusMeters: 250 }));
+  await controller.updateCircle(circle.copy({ id: 'c1', radiusMeters: 250 }));
   assert.deepEqual(sent(), ['updateCircle']);
   assert.equal(rn.commands[0].args[0].radiusMeters, 250);
 
@@ -122,12 +141,12 @@ test('shapes composed before the map loads are queued and flushed on load', asyn
 test('an update before load replaces the queued composition instead of being sent', async () => {
   const { controller } = newController();
   const center = createGeoPoint({ latitude: 35, longitude: 139 });
-  await controller.compositionCircles([createCircleState({ id: 'a', center, radiusMeters: 10 })]);
+  void controller.compositionCircles([createCircleState({ id: 'a', center, radiusMeters: 10 })]);
   await controller.updateCircle(createCircleState({ id: 'b', center, radiusMeters: 20 }));
   assert.deepEqual(rn.commands, []);
   controller.onNativeMapLoaded();
-  const [payload] = rn.commands.find((c) => c.command === 'compositionCircles').args;
-  assert.deepEqual(payload.map((c) => c.id), ['a', 'b']);
+  const [, , , payload] = rn.commands.find((c) => c.command === 'appendOverlayComposition').args;
+  assert.deepEqual(payload.ids, ['a', 'b']);
   controller.destroy();
 });
 
